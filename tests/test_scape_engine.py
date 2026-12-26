@@ -295,17 +295,16 @@ class TestComputePhi:
         phi = SCAPEEngine.compute_phi(scores, weights)
         assert phi == pytest.approx(val, abs=1e-9)
 
-    def test_manual_weighted_sum(self):
-        """Verify against a hand-calculated weighted linear sum."""
+    def test_manual_weighted_geometric_mean(self):
+        """Verify against a hand-calculated weighted geometric mean."""
         scores = {"C0": 0.5, "C1": 0.8, "C2": 1.0,
                   "C3": 0.3, "C4": 1.0, "C5": None}
         weights = [0.1, 0.2, 0.25, 0.25, 0.1, 0.1]
-        
+
         # C5 is None, so total_weight = 1.0 - 0.10 = 0.90
-        # sum = 0.1*0.5 + 0.2*0.8 + 0.25*1.0 + 0.25*0.3 + 0.1*1.0
-        # sum = 0.05 + 0.16 + 0.25 + 0.075 + 0.10 = 0.635
-        # expected = 0.635 / 0.90 = 0.7055555...
-        expected = 0.7055555555555556
+        expected = math.exp(
+            (0.1 * math.log(0.5) + 0.2 * math.log(0.8) + 0.25 * math.log(0.3)) / 0.90
+        )
         phi = SCAPEEngine.compute_phi(scores, weights)
         assert phi == pytest.approx(expected, rel=1e-6)
 

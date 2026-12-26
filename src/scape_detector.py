@@ -401,7 +401,10 @@ def lambda_handler(event: Dict, context: Any) -> Dict:
     try:
         # Support SQS event source mapping batches as well as direct EventBridge events.
         if isinstance(event, dict) and isinstance(event.get("Records"), list):
-            from event_normalizer import unwrap_cloudtrail_event
+            try:
+                from event_normalizer import unwrap_cloudtrail_event
+            except ImportError:
+                from src.event_normalizer import unwrap_cloudtrail_event
             results = []
             for record in event["Records"]:
                 detail = unwrap_cloudtrail_event(record)
