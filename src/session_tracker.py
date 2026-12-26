@@ -12,6 +12,11 @@ from collections import OrderedDict
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
+try:
+    from event_normalizer import resolve_session_id
+except ImportError:
+    from src.event_normalizer import resolve_session_id
+
 
 class SessionTracker:
     """Production-grade session tracker with decay-based expiry and LRU caching.
@@ -130,55 +135,8 @@ class SessionTracker:
     # ------------------------------------------------------------------
     @staticmethod
     def _resolve_session_id(event: Dict[str, Any]) -> str:
-        """Extract the best session identifier from a CloudTrail event.
-
-        Priority chain:
-        1. sourceIdentity (most stable, survives credential rotations)
-        2. ARN + sourceIPAddress (pseudo-stable across temp creds)
-        3. ARN alone
-        4. accessKeyId
-        5. userName or principalId
-        6. Explicit sessionId (from SCAPE-formatted events)
-        7. Fallback to 'default'
-        """
-        uid = event.get("userIdentity", {})
-        src_ip = event.get("sourceIPAddress", "")
-
-        if isinstance(uid, dict):
-            # Priority 1: sourceIdentity (most stable)
-            session_ctx = uid.get("sessionContext", {})
-            if isinstance(session_ctx, dict):
-                issuer = session_ctx.get("sessionIssuer", {})
-                if isinstance(issuer, dict) and issuer.get("sourceIdentity"):
-                    return issuer["sourceIdentity"]
-                attrs = session_ctx.get("attributes", {})
-                if isinstance(attrs, dict) and attrs.get("sourceIdentity"):
-                    return attrs["sourceIdentity"]
-
-            # Priority 2: ARN + sourceIP (pseudo-stable)
-            arn = uid.get("arn")
-            if arn and src_ip:
-                return f"{arn}:{src_ip}"
-
-            # Priority 3: ARN alone
-            if arn:
-                return arn
-
-            # Priority 4: accessKeyId
-            if uid.get("accessKeyId"):
-                return uid["accessKeyId"]
-
-            # Priority 5: userName or principalId
-            if uid.get("userName"):
-                return uid["userName"]
-            if uid.get("principalId"):
-                return uid["principalId"]
-
-        # Priority 6: explicit sessionId
-        if event.get("sessionId"):
-            return event["sessionId"]
-
-        return "default"
+        """Delegate to SCAPE's canonical CloudTrail session resolver."""
+        return resolve_session_id(event)
 
     @staticmethod
     def _parse_time(ts_str: str) -> datetime:

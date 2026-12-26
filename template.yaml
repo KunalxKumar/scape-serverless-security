@@ -187,6 +187,71 @@ Resources:
       Protocol: email
       Endpoint: !Ref AlertEmail
 
+
+  # ---- SQS: durable CloudTrail event buffer ----
+  ScapeEventQueueDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${AWS::StackName}-events-dlq"
+      MessageRetentionPeriod: 1209600
+
+  ScapeEventQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${AWS::StackName}-events"
+      VisibilityTimeout: 180
+      ReceiveMessageWaitTimeSeconds: 20
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt ScapeEventQueueDLQ.Arn
+        maxReceiveCount: 5
+
+  ScapeEventQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref ScapeEventQueue
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: EventBridgeSendMessage
+            Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt ScapeEventQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !GetAtt ScapeEventRule.Arn
+
+  ScapeEventRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub "${AWS::StackName}-cloudtrail-events"
+      State: ENABLED
+      EventPattern:
+        source:
+          - aws.s3
+          - aws.dynamodb
+          - aws.lambda
+          - aws.logs
+          - aws.iam
+          - aws.sts
+          - aws.ec2
+          - aws.kms
+        detail-type:
+          - AWS API Call via CloudTrail
+        detail:
+          eventName:
+            - anything-but:
+              - prefix: "Describe"
+              - prefix: "List"
+              - prefix: "Get"
+              - "AssumeRole"
+              - "ConsoleLogin"
+      Targets:
+        - Id: ScapeEventQueueTarget
+          Arn: !GetAtt ScapeEventQueue.Arn
+
   # ---- Lambda: Detector (Phase 5.1) ----
   ScapeDetectorFunction:
     Type: AWS::Serverless::Function
@@ -238,30 +303,13 @@ Resources:
                 - !Sub "arn:aws:s3:::${ModelBucket}/${ModelKey}"
                 - !Sub "arn:aws:s3:::${ModelBucket}/scape-model/shadow_engine.json"
       Events:
-        CloudTrailEvent:
-          Type: EventBridgeRule
+        CloudTrailQueue:
+          Type: SQS
           Properties:
-            Pattern:
-              source:
-                - aws.s3
-                - aws.dynamodb
-                - aws.lambda
-                - aws.logs
-                - aws.iam
-                - aws.sts
-                - aws.ec2
-                - aws.kms
-              detail-type:
-                - AWS API Call via CloudTrail
-              detail:
-                # Exclude read-only events to reduce cost/noise
-                eventName:
-                  - anything-but:
-                    - prefix: "Describe"
-                    - prefix: "List"
-                    - prefix: "Get"
-                    - "AssumeRole"
-                    - "ConsoleLogin"
+            Queue: !GetAtt ScapeEventQueue.Arn
+            BatchSize: 10
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
 
   # ---- Lambda: Whitelist Feedback (Phase 4.1) ----
   ScapeWhitelistFunction:
@@ -287,6 +335,8 @@ Resources:
           Properties:
             Path: /whitelist
             Method: POST
+            Auth:
+              Authorizer: AWS_IAM
 
   # ---- CloudWatch Dashboard (Phase 5.3) ----
   ScapeDashboard:
@@ -376,6 +426,14 @@ Outputs:
   StateTableName:
     Description: DynamoDB table for session state
     Value: !Ref ScapeStateTable
+  EventQueueName:
+    Description: SQS queue buffering CloudTrail events before detection
+    Value: !Ref ScapeEventQueue
+
+  EventQueueDlqName:
+    Description: SQS dead-letter queue for failed SCAPE events
+    Value: !Ref ScapeEventQueueDLQ
+
 
   WhitelistTableName:
     Description: DynamoDB table for whitelist
