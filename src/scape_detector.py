@@ -21,7 +21,6 @@ Environment variables:
   NOISE_FILTER_ACTIONS - Comma-separated actions to skip (e.g. "AssumeRole,GetCallerIdentity")
 """
 
-import hashlib
 import json
 import os
 import time
@@ -29,6 +28,11 @@ import copy
 import logging
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Set
+
+try:
+    from event_normalizer import normalize_cloudtrail_event
+except ImportError:
+    from src.event_normalizer import normalize_cloudtrail_event
 
 logger = logging.getLogger("scape-detector")
 logger.setLevel(logging.INFO)
@@ -256,17 +260,22 @@ def _flush_writes():
         _write_buffer = []
         _last_flush_time = time.time()
         return
+
+    pending = list(_write_buffer)
     try:
         table = _dynamodb.Table(STATE_TABLE)
         with table.batch_writer() as batch:
-            for item in _write_buffer:
+            for item in pending:
                 batch.put_item(Item=item)
-        logger.info(f"Flushed {len(_write_buffer)} session updates")
-    except Exception as e:
-        logger.error(f"Flush failed: {e}")
-    finally:
-        _write_buffer = []
-        _last_flush_time = time.time()
+    except Exception as exc:
+        logger.error("DynamoDB session flush failed; preserving buffer for retry: %s", exc)
+        # Keep the buffer intact. The caller must surface the exception to
+        # SQS/Lambda so the source event is retried.
+        raise
+
+    _write_buffer = []
+    _last_flush_time = time.time()
+    logger.info("Flushed %d session updates", len(pending))
 
 
 # ---------------------------------------------------------------------------
@@ -349,63 +358,76 @@ def _send_alert(ct_event, result, session_id):
 
 
 # ---------------------------------------------------------------------------
-# Resolve session ID (mirrors session_tracker.py logic)
-# ---------------------------------------------------------------------------
-def _resolve_session_id(event: Dict) -> str:
-    """Extract the best session identifier from a CloudTrail event.
-
-    [FIX 7] Falls back to a hash of the userIdentity blob instead of the
-    string "default". The old behaviour caused all unresolved sessions to
-    share a single DynamoDB key, corrupting C1 transition tracking.
-    """
-    uid = event.get("userIdentity", {})
-    if isinstance(uid, dict):
-        sc = uid.get("sessionContext", {})
-        if isinstance(sc, dict):
-            issuer = sc.get("sessionIssuer", {})
-            if isinstance(issuer, dict) and issuer.get("sourceIdentity"):
-                return issuer["sourceIdentity"]
-            attrs = sc.get("attributes", {})
-            if isinstance(attrs, dict) and attrs.get("sourceIdentity"):
-                return attrs["sourceIdentity"]
-        if uid.get("arn"):
-            return uid["arn"]
-        if uid.get("accessKeyId"):
-            return uid["accessKeyId"]
-        if uid.get("userName"):
-            return uid["userName"]
-        if uid.get("principalId"):
-            return uid["principalId"]
-    if event.get("sessionId"):
-        return event["sessionId"]
-
-    # [FIX 7] Deterministic fallback from identity blob instead of "default"
-    fallback = hashlib.sha256(
-        json.dumps(event.get("userIdentity", {}), sort_keys=True).encode()
-    ).hexdigest()[:16]
-    return f"unknown-{fallback}"
-
-
-# ---------------------------------------------------------------------------
 # Lambda Handler
 # ---------------------------------------------------------------------------
 _shadow_update_counter = 0
 
+def _is_sqs_batch(event: Dict) -> bool:
+    """Return True when Lambda was invoked by an SQS event source mapping."""
+    records = event.get("Records")
+    return (
+        isinstance(records, list)
+        and bool(records)
+        and any(record.get("eventSource") == "aws:sqs" for record in records)
+    )
+
+
+def _decode_sqs_body(record: Dict) -> Dict:
+    """Decode one SQS message body into the original EventBridge event."""
+    body = record.get("body", "{}")
+    if not isinstance(body, str):
+        raise ValueError("SQS message body must be a JSON string")
+    decoded = json.loads(body)
+    if not isinstance(decoded, dict):
+        raise ValueError("SQS message body must contain a JSON object")
+    return decoded
+
+
+def _handle_sqs_batch(event: Dict, context: Any) -> Dict:
+    """Process an SQS batch and return only failed message IDs for retry."""
+    global _shadow_update_counter, _write_buffer, _last_flush_time
+
+    failures = []
+    for record in event.get("Records", []):
+        message_id = record.get("messageId")
+        _write_buffer = []
+        _last_flush_time = time.time()
+
+        try:
+            message = _decode_sqs_body(record)
+            _handle_event(message, context)
+
+            # Flush after each successful record so DynamoDB failures can be
+            # attributed to the exact SQS message being retried.
+            _flush_writes()
+        except Exception as exc:
+            logger.exception("SQS record failed; requesting retry: %s", exc)
+            # Do not let a failed record's buffered state leak into the next
+            # message or a later warm invocation. The record itself is retried.
+            _write_buffer = []
+            if message_id:
+                failures.append({"itemIdentifier": message_id})
+
+    return {"batchItemFailures": failures}
+
+
 def lambda_handler(event: Dict, context: Any) -> Dict:
     global _shadow_update_counter, _write_buffer, _last_flush_time
 
-    # [FIX 1] Reset write buffer per-invocation to prevent cross-invocation
-    # contamination in warm Lambda containers. A failed flush from invocation
-    # N must not bleed into invocation N+1.
+    if _is_sqs_batch(event):
+        return _handle_sqs_batch(event, context)
+
     _write_buffer = []
     _last_flush_time = time.time()
 
-    # [FIX 3] Wrap entire handler in try/finally so _flush_writes() is
-    # guaranteed to run even on exceptions, timeouts, or memory limits.
+    # EventBridge/direct invocation path. Any DynamoDB flush failure now
+    # propagates to the Lambda runtime so the event is retried rather than
+    # silently discarded.
     try:
         return _handle_event(event, context)
     finally:
-        _flush_writes()
+        if _write_buffer:
+            _flush_writes()
 
 
 def _handle_event(event: Dict, context: Any) -> Dict:
@@ -414,14 +436,15 @@ def _handle_event(event: Dict, context: Any) -> Dict:
     _init_aws()
     engine = _load_engine()
 
-    ct_event = event.get("detail", event)
+    raw_event = event.get("detail", event)
+    ct_event = normalize_cloudtrail_event(raw_event)
     action = ct_event.get("eventName", "Unknown")
 
     # --- Noise filter: skip noisy service-to-service actions ---
     if action in NOISE_FILTER_ACTIONS or (NOISE_FILTER_PREFIXES and action.startswith(NOISE_FILTER_PREFIXES)):
         return {"statusCode": 200, "decision": "SKIP", "filtered": True}
 
-    session_id = _resolve_session_id(ct_event)
+    session_id = ct_event["session_id"]
 
     # --- Phase 4.1: Check whitelist BEFORE scoring ---
     resource = "*"
