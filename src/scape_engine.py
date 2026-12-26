@@ -337,24 +337,17 @@ class SCAPEEngine:
         return 1.0 if resource in self.resource_sets[action] else 0.0
 
     def score_c3(self, action: str) -> float:
-        """Implements C3 — Log-normalised global action frequency.
+        """Implements C3 — Normalized action frequency P(action) in [0, 1].
 
-        Maps raw frequency to [0, 1] using the same log-scale normalization
-        as C1, so that legitimate actions that are common relative to the
-        corpus (but not dominant) do not get over-penalized.
+        Returns count(action) / total_global_events so scores form a proper
+        probability distribution summing to 1.0 across the seen vocabulary.
         """
         if self.total_global_events == 0:
             return 1.0
         count = self.global_action_counts.get(action, 0)
         if count == 0:
             return 0.0
-
-        freq = count / self.total_global_events
-        min_freq = 1.0 / self.total_global_events
-        normalized = (math.log(freq) - math.log(min_freq)) / (
-            0.0 - math.log(min_freq)
-        )
-        return max(0.0, min(1.0, normalized))
+        return count / self.total_global_events
 
     def score_c4(self, action: str, delta_t: Optional[float]) -> float:
         """Implements C4 — Gaussian likelihood over inter-event latency.
@@ -403,41 +396,27 @@ class SCAPEEngine:
     @staticmethod
     def compute_phi(scores: Dict[str, Optional[float]],
                     weights: List[float]) -> float:
-        """Weighted aggregation with soft C2/C3 penalty.
+        """Weighted geometric mean across active (non-None) C0-C5 dimensions.
 
-        A hard veto (phi = 0) can collapse scores under mixed distributions.
-        This applies a bounded multiplicative penalty for low C2/C3 instead.
+        Uses the provided *weights* list ordered [C0, C1, C2, C3, C4, C5],
+        redistributing weight automatically when a dimension is None.
         """
-        VETO_THRESHOLD = 0.10
-        VETO_DIMS = {'C2', 'C3'}
-        penalty = 1.0
-        for dim in VETO_DIMS:
-            score = scores.get(dim)
-            if score is not None and score < VETO_THRESHOLD:
-                penalty *= max(0.1, score / VETO_THRESHOLD)
-
-        PHI_WEIGHTS = {
-            'C0': 0.10,
-            'C1': 0.20,
-            'C2': 0.25,
-            'C3': 0.25,
-            'C4': 0.10,
-            'C5': 0.10,
-        }
-
-        weighted_sum = 0.0
+        EPS = 1e-15
+        dims = ("C0", "C1", "C2", "C3", "C4", "C5")
+        log_sum = 0.0
         total_weight = 0.0
 
-        for dim, w in PHI_WEIGHTS.items():
+        for dim, w in zip(dims, weights):
             s = scores.get(dim)
-            if s is not None:
+            if s is not None and w > 0:
+                clamped = max(EPS, min(1.0, float(s)))
+                log_sum += w * math.log(clamped)
                 total_weight += w
-                weighted_sum += w * s
 
-        if total_weight == 0:
+        if total_weight == 0.0:
             return 1.0
 
-        return (weighted_sum / total_weight) * penalty
+        return float(math.exp(log_sum / total_weight))
 
     def compute_weighted_phi(self, scores: Dict[str, Optional[float]],
                              session_event_count: int) -> float:

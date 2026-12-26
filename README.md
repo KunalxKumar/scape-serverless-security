@@ -1,9 +1,11 @@
 # SCAPE: Structural Context-Aware Probabilistic Engine
 
-Runtime anomaly detection and adaptive policy engine for **AWS Lambda** and **CloudTrail** telemetry, replacing static indicator matching with a six-dimension (`C0`–`C5`) structural consistency model.
+**SCAPE is an event-driven AWS security detector that analyzes CloudTrail API activity using contextual behavioral consistency (`C0`–`C5`) and generates anomaly alerts (`ALLOW` / `ALERT`).**
 
-![Python](https://img.shields.io/badge/Python-3-3776AB)
-![Domain](https://img.shields.io/badge/Security-AWS%20Serverless%20%2F%20CloudTrail-FF9900)
+It is designed to run continuously as a deployed AWS Lambda service—no local terminal or background Python process is required during normal operation.
+
+![Python](https://img.shields.io/badge/Python-3.12-3776AB)
+![AWS](https://img.shields.io/badge/AWS-Lambda%20%7C%20EventBridge%20%7C%20SQS-FF9900)
 ![Tests](https://img.shields.io/badge/Tests-Pytest-0A9EDC)
 
 ---
@@ -12,52 +14,42 @@ Runtime anomaly detection and adaptive policy engine for **AWS Lambda** and **Cl
 
 ```mermaid
 flowchart LR
-  RAW["Raw CloudTrail CSV / JSON Logs"] -->|"pipeline/preprocess.py"| EVENTS["Normalized Session Event Streams"]
-  NORMAL["Normal Baseline Traffic (data/)"] -->|"pipeline/train.py / train_my_logs.py"| MODEL["Calibrated SCAPE C0-C5 Model (models/)"]
-  EVENTS -->|"pipeline/test.py / evaluate_my_model.py"| ENGINE["SCAPE Engine (src/scape_engine.py)"]
-  MODEL --> ENGINE
-  ENGINE -->|"Per-event Φ Score & Violation Vector"| OUT["ALLOW / BLOCK + results/ Reports"]
+  API["AWS API Activity"] --> CT["CloudTrail"]
+  CT --> EB["EventBridge Rule"]
+  EB --> SQS["SQS Queue (+ DLQ)"]
+  SQS --> L["SCAPE Detector Lambda (src/scape_detector.py)"]
+  S3["S3 Production Model"] --> L
+  L --> NORM["event_normalizer.py"]
+  NORM --> ENG["SCAPEEngine (C0-C5 -> Phi -> ALLOW / ALERT)"]
+  ENG --> DDB["DynamoDB (Sessions / Whitelist)"]
+  ENG --> SNS["SNS Security Alerts"]
+  ENG --> CW["CloudWatch Dashboard & Alarms"]
 ```
 
 ---
 
-## The C0–C5 Structural Consistency Model
+## Behavioral Consistency Dimensions (`C0`–`C5`)
 
-SCAPE evaluates each AWS API event across six behavioral dimensions:
-
-- **`C0` (Session Context):** Validates session entry points and origin patterns against historical normal baselines.
-- **`C1` (Transition Flow):** Models action sequences as a Markov chain (`A -> B -> C`) to detect unexpected privilege-escalation transitions.
-- **`C2` (Resource Bound):** Binds API actions to permitted resource ARNs (e.g., restricting S3 reads to authorized buckets).
-- **`C3` (Global Rarity):** Flags historically rare API actions across the account that indicate reconnaissance or escalation.
-- **`C4` (Timing):** Tracks execution latency and inter-event timing variance to flag abnormal stalls or bursts.
-- **`C5` (Data Flow):** *(Experimental)* Monitors data-transfer volume anomalies to detect potential exfiltration.
+- **`C0` (Session Context):** Validates session entry points against historical normal baselines.
+- **`C1` (Transition Flow):** Evaluates action sequences (`A -> B`) using a Markov transition model.
+- **`C2` (Resource Bound):** Checks whether API calls target expected resource ARNs/buckets.
+- **`C3` (Contextual Rarity):** Flags unusual actions relative to normal activity baselines.
+- **`C4` (Timing):** Detects abnormal inter-event timing variance.
+- **`C5` (Data Flow):** *(Experimental)* Tracks transfer volume anomalies where `bytes_out` is available.
 
 ---
 
-## Evaluation Highlights
+## Production vs. Research Layout
 
-### Synthetic Adversarial Baseline Comparison
-Evaluated on synthetically seeded normal and adversarial execution streams (Normal Set Precision/Recall report `0` via `zero_division=0` because there are zero expected positives and `0` false positives):
+- **Production (`src/`):** `scape_detector.py`, `scape_engine.py`, `session_tracker.py`, `event_normalizer.py`, `scape_whitelist.py`, `multi_account.py`, `guarded_learning.py`, `tau_calibrator.py`, `static_analyzer.py`.
+- **Infrastructure (`template.yaml`):** AWS SAM template defining CloudTrail, EventBridge, SQS + DLQ, Lambda, DynamoDB, SNS, CloudWatch dashboard, and error/DLQ alarms.
+- **Research (`research/`, `pipeline/`, `evaluation/`):** Offline training, benchmarking, and experimental artifacts (`research/scripts/train_my_logs.py`, `research/scripts/evaluate_my_model.py`, `research/results/models/`).
 
-| Model | Attack Set Precision | Attack Set Recall | F1 Score |
-| :--- | :---: | :---: | :---: |
-| **Static IAM Baseline** | `1.000` | `0.500` | `0.667` |
-| **SCAPE (`C0`–`C5`)** | `1.000` | **`0.975`** | **`0.987`** |
-
-### Held-Out `flAWS.cloud` CloudTrail Benchmark
-Validated against the **flAWS.cloud CloudTrail dataset** (`nobukim/aws-cloudtrails-dataset-from-flaws-cloud`) with the threshold `tau` fixed strictly on the synthetic training corpus prior to evaluation (zero tuning on flAWS data):
-
-| Metric | Value |
-| :--- | :--- |
-| **Total Events** | `1,939,207` across `114` sessions and `334` unique AWS API actions |
-| **Anomalies Detected** | `1,939,207` (`100.00%`, Φ = `0.00–0.10`) |
-| **Throughput** | `91,796` events/sec |
-| **Primary Violations** | `C0` (Session Context), `C3` (Global Rarity) |
-| **Top Attack Action** | `RunInstances` (`68.2%` of anomalies) |
+> **Note on Enforcement:** The legacy `scape_enforcer.py` stub has been removed. SCAPE currently performs detection and alerting (`ALLOW` / `ALERT`) rather than synchronous API blocking.
 
 ---
 
-## Quick Start
+## Quick Start (Local Development & Deployment)
 
 ```bash
 git clone https://github.com/KunalxKumar/scape-serverless-security.git
@@ -67,26 +59,9 @@ pip install -r requirements.txt
 pytest
 ```
 
-### Run the Pipeline
+Deploy the AWS stack with AWS SAM:
 
 ```bash
-# Train a calibrated model on local CloudTrail logs (caps FPR at 1%)
-python train_my_logs.py
-
-# Evaluate an existing model
-python evaluate_my_model.py
-
-# Run the full flAWS pipeline
-python pipeline/preprocess.py --stats-only
-python pipeline/train.py --output models/flaws_engine.json
-python pipeline/test.py --model models/flaws_engine.json
+sam build
+sam deploy --guided
 ```
-
-### Repository Layout
-
-- `src/` — Core engine (`scape_engine.py`, `scape_detector.py`, `session_tracker.py`)
-- `pipeline/` — Modular `flAWS` dataset preprocessing, training, and scoring scripts
-- `deploy/` — AWS Lambda SAM template (`template.yaml`) and IAM policies
-- `evaluation/` — Ablation studies and metric evaluation scripts
-- `docs/` — Operational documentation (`docs/operations.md`)
-- `tests/` — Automated pytest test suite
