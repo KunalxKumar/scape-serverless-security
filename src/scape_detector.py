@@ -394,15 +394,19 @@ _shadow_update_counter = 0
 def lambda_handler(event: Dict, context: Any) -> Dict:
     global _shadow_update_counter, _write_buffer, _last_flush_time
 
-    # [FIX 1] Reset write buffer per-invocation to prevent cross-invocation
-    # contamination in warm Lambda containers. A failed flush from invocation
-    # N must not bleed into invocation N+1.
+    # Reset write buffer per-invocation to prevent cross-invocation contamination.
     _write_buffer = []
     _last_flush_time = time.time()
 
-    # [FIX 3] Wrap entire handler in try/finally so _flush_writes() is
-    # guaranteed to run even on exceptions, timeouts, or memory limits.
     try:
+        # Support SQS event source mapping batches as well as direct EventBridge events.
+        if isinstance(event, dict) and isinstance(event.get("Records"), list):
+            from event_normalizer import unwrap_cloudtrail_event
+            results = []
+            for record in event["Records"]:
+                detail = unwrap_cloudtrail_event(record)
+                results.append(_handle_event({"detail": detail}, context))
+            return {"statusCode": 200, "processed": len(results), "results": results}
         return _handle_event(event, context)
     finally:
         _flush_writes()
@@ -518,13 +522,11 @@ def _handle_event(event: Dict, context: Any) -> Dict:
     # --- Metrics ---
     _emit_metrics(decision, phi, action)
 
-    # --- Alert on anomalies ---
-    if decision == "BLOCK":
+    # --- Alert on anomalies (DETECT -> SCORE -> ALERT; no synchronous blocking) ---
+    if decision in ("ALERT", "BLOCK"):
+        decision = "ALERT"
+        result = {**result, "decision": "ALERT"}
         _send_alert(ct_event, result, session_id)
-
-    # --- Enforcement ---
-    if ENFORCEMENT_MODE == "active" and decision == "BLOCK":
-        logger.warning(f"ENFORCEMENT: blocking {action} (phi={phi:.4f})")
 
     return {
         "statusCode": 200,
